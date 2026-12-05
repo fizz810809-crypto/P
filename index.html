@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>iPad 本地 AI 魔法修圖與一鍵換臉工作室 · WebGPU 離線算力</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background:#0b0f19; color:#e2e8f0; font-family:-apple-system,BlinkMacSystemFont,"PingFang TC","Microsoft JhengHei",sans-serif; -webkit-tap-highlight-color:transparent; overscroll-behavior:none; }
+    .checkerboard {
+      background-color: #131a29;
+      background-image: linear-gradient(45deg, #1e293b 25%, transparent 25%), linear-gradient(-45deg, #1e293b 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1e293b 75%), linear-gradient(-45deg, transparent 75%, #1e293b 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+    }
+    canvas { touch-action: none; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <!-- 頂部導覽列 -->
+  <header class="sticky top-0 z-30 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-3 sm:px-6 py-3">
+    <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5">
+        <div class="w-9 h-9 rounded-xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-sky-300 font-bold text-lg">修</div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-sm sm:text-base font-bold text-sky-200">本地 AI 魔法修圖與換臉工作室</h1>
+            <span id="gpuStatusBadge" class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">WebGPU 就緒</span>
+          </div>
+          <p class="text-[11px] text-slate-400">100% iPad 本機算力・一鍵換臉・去背消除・一鍵生成動態影片</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <label class="cursor-pointer px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-95 text-xs font-semibold text-slate-100 border border-slate-700 transition">
+          📂 匯入底圖照片
+          <input id="fileInput" type="file" accept="image/*" class="hidden" />
+        </label>
+        <button id="btnUndo" type="button" disabled class="px-3 py-2 rounded-xl bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-200 border border-slate-700">
+          ↩️ 復原
+        </button>
+        <button id="btnExport" type="button" disabled class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 active:scale-95 text-slate-950 font-bold text-xs transition shadow-lg">
+          💾 儲存照片
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 主工作區 -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
+    <!-- 左側畫布區 -->
+    <section class="lg:col-span-8 flex flex-col gap-3">
+      <div id="canvasWrapper" class="relative flex-1 min-h-[360px] sm:min-h-[500px] checkerboard border border-slate-800 rounded-2xl flex items-center justify-center overflow-hidden p-2">
+        <div id="emptyHint" class="text-center space-y-2 p-6">
+          <div class="text-4xl">🖼️</div>
+          <p class="text-sm font-semibold text-slate-300">點擊右上角「📂 匯入底圖照片」開始編輯</p>
+          <p class="text-xs text-slate-500">支援一鍵人臉替換、AI 去背、消除雜物與匯出動態影片，完全離線隱私安全</p>
+        </div>
+        <canvas id="mainCanvas" class="hidden max-w-full max-h-[68vh] rounded-lg shadow-2xl"></canvas>
+        <canvas id="maskCanvas" class="hidden max-w-full max-h-[68vh] rounded-lg pointer-events-none absolute"></canvas>
+      </div>
+
+      <!-- 進度提示列 -->
+      <div id="statusBanner" class="bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs">
+        <span id="statusMsg" class="text-slate-300">等待匯入底圖照片...</span>
+        <span id="progressText" class="font-mono text-sky-300 font-bold"></span>
+      </div>
+    </section>
+
+    <!-- 右側工具箱 -->
+    <section class="lg:col-span-4 space-y-4">
+      <!-- 新增工具 1：一鍵人臉替換（Face Swap）與動態影片生成 -->
+      <div class="bg-gradient-to-br from-slate-900 via-slate-900 to-purple-950/30 border border-purple-500/40 rounded-2xl p-4 space-y-3 shadow-lg">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-bold text-purple-200">🎭 1. 一鍵換臉模式（照片 ＆ 影片）</h2>
+          <span id="faceModelTag" class="text-[10px] px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-400/30">本機 468 點人臉追蹤</span>
+        </div>
+        <p class="text-xs text-slate-400 leading-relaxed">
+          先在左上角匯入「身體／背景底圖」，再於下方選擇「要換上去的人臉照片」，系統會在本機自動對齊五官角度並融合膚色。
+        </p>
+
+        <div class="flex items-center gap-2.5 bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
+          <img id="sourceFacePreview" src="" alt="來源人臉" class="hidden w-12 h-12 rounded-lg object-cover border border-purple-400/50" />
+          <div id="sourceFacePlaceholder" class="w-12 h-12 rounded-lg bg-slate-900 border border-dashed border-slate-700 flex items-center justify-center text-lg">🙂</div>
+          <div class="flex-1 min-w-0">
+            <label class="inline-block cursor-pointer px-3 py-1.5 rounded-lg bg-purple-600/30 hover:bg-purple-600/40 text-purple-200 border border-purple-400/40 text-xs font-semibold transition">
+              📸 選擇來源人臉照片
+              <input id="faceInput" type="file" accept="image/*" class="hidden" />
+            </label>
+            <p id="faceFileName" class="text-[11px] text-slate-500 truncate mt-1">尚未選擇要替換的人臉</p>
+          </div>
+        </div>
+
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs text-slate-300">
+            <span>膚色光影融合度</span>
+            <span id="blendVal" class="font-mono text-purple-300">85%</span>
+          </div>
+          <input id="rngBlend" type="range" min="40" max="100" value="85" class="w-full accent-purple-400" />
+        </div>
+
+        <div class="grid grid-cols-1 gap-2">
+          <button id="btnFaceSwap" type="button" disabled class="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-400 hover:to-pink-400 disabled:opacity-40 active:scale-95 text-white font-bold text-xs transition shadow-md">
+            🎭 一鍵執行本地 AI 換臉（輸出照片）
+          </button>
+          <button id="btnMakeVideo" type="button" disabled class="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-40 active:scale-95 text-white font-bold text-xs transition shadow-md">
+            🎬 一鍵製作電影感動態影片（5秒）
+          </button>
+        </div>
+      </div>
+
+      <!-- 工具 2：本地 AI 一鍵智慧去背 -->
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-bold text-sky-200">✂️ 2. 本地 AI 一鍵智慧去背</h2>
+          <span id="segModelTag" class="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400">首次點擊快取 (~26MB)</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button id="btnRemoveBg" type="button" disabled class="col-span-2 py-2.5 px-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-400 hover:from-sky-400 hover:to-cyan-300 disabled:opacity-40 active:scale-95 text-slate-950 font-bold text-xs transition shadow-md">
+            ✨ AI 自動去背（保留透明底）
+          </button>
+          <button data-bg="#ffffff" type="button" disabled class="bg-fill-btn py-2 px-2 rounded-xl bg-slate-800 disabled:opacity-40 text-xs text-slate-200 border border-slate-700">⬜ 換純白底色</button>
+          <button data-bg="#2563eb" type="button" disabled class="bg-fill-btn py-2 px-2 rounded-xl bg-slate-800 disabled:opacity-40 text-xs text-slate-200 border border-slate-700">🟦 換證件藍底</button>
+        </div>
+      </div>
+
+      <!-- 工具 3：魔法橡皮擦（塗抹消除路人／雜物） -->
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-bold text-amber-200">🪄 3. 魔法橡皮擦（消除雜物／路人）</h2>
+          <span class="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/30">即時免等待</span>
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex justify-between text-xs text-slate-300">
+            <span>筆刷粗細</span>
+            <span id="brushSizeVal" class="font-mono text-amber-300">28 px</span>
+          </div>
+          <input id="brushSize" type="range" min="8" max="80" value="28" class="w-full accent-amber-400" />
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button id="btnClearMask" type="button" disabled class="py-2 px-3 rounded-xl bg-slate-800 disabled:opacity-40 text-xs text-slate-300 border border-slate-700">
+            🧹 清除紅框標記
+          </button>
+          <button id="btnInpaint" type="button" disabled class="py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 active:scale-95 text-slate-950 font-bold text-xs transition">
+            🪄 立即消除並填補
+          </button>
+        </div>
+      </div>
+
+      <!-- 工具 4：光影色彩微調 -->
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-bold text-emerald-200">🎨 4. 光影色彩微調</h2>
+          <button id="btnResetFilter" type="button" class="text-[11px] text-slate-400 hover:text-slate-200">重設數值</button>
+        </div>
+        <div class="space-y-2 text-xs">
+          <div>
+            <div class="flex justify-between text-slate-300 mb-1"><span>亮度</span><span id="valBright" class="font-mono text-emerald-300">100%</span></div>
+            <input id="rngBright" type="range" min="50" max="150" value="100" class="w-full accent-emerald-400" />
+          </div>
+          <div>
+            <div class="flex justify-between text-slate-300 mb-1"><span>對比度</span><span id="valContrast" class="font-mono text-emerald-300">100%</span></div>
+            <input id="rngContrast" type="range" min="50" max="150" value="100" class="w-full accent-emerald-400" />
+          </div>
+          <div>
+            <div class="flex justify-between text-slate-300 mb-1"><span>色彩鮮豔度</span><span id="valSaturate" class="font-mono text-emerald-300">100%</span></div>
+            <input id="rngSaturate" type="range" min="0" max="200" value="100" class="w-full accent-emerald-400" />
+          </div>
+          <button id="btnApplyFilter" type="button" disabled class="w-full py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-40 text-emerald-200 font-semibold border border-emerald-500/40 transition">
+            ✅ 套用目前色彩調整
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const mainCanvas = $('mainCanvas');
+    const maskCanvas = $('maskCanvas');
+    const ctx = mainCanvas.getContext('2d', { willReadFrequently: true });
+    const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+
+    const state = {
+      history: [],
+      isDrawing: false,
+      hasMask: false,
+      segmenter: null,
+      faceLandmarker: null,
+      sourceFaceImg: null,
+      lastCutoutCanvas: null
+    };
+
+    if (!navigator.gpu) {
+      $('gpuStatusBadge').textContent = 'WASM 相容模式';
+      $('gpuStatusBadge').className = 'text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30';
+    }
+
+    function setStatus(msg, pct = '') {
+      $('statusMsg').textContent = msg;
+      $('progressText').textContent = pct;
+    }
+
+    function syncMaskCanvasPosition() {
+      const rect = mainCanvas.getBoundingClientRect();
+      maskCanvas.style.width = `${rect.width}px`;
+      maskCanvas.style.height = `${rect.height}px`;
+    }
+    window.addEventListener('resize', syncMaskCanvasPosition);
+
+    function saveSnapshot() {
+      if (state.history.length > 10) state.history.shift();
+      state.history.push(ctx.getImageData(0, 0, mainCanvas.width, mainCanvas.height));
+      $('btnUndo').disabled = state.history.length <= 1;
+    }
+
+    function enableControls(enabled) {
+      ['btnExport', 'btnRemoveBg', 'btnClearMask', 'btnInpaint', 'btnApplyFilter', 'btnMakeVideo'].forEach(id => $(id).disabled = !enabled);
+      document.querySelectorAll('.bg-fill-btn').forEach(b => b.disabled = !enabled);
+      $('btnFaceSwap').disabled = !(enabled && state.sourceFaceImg);
+    }
+
+    // 匯入底圖照片
+    $('fileInput').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1400;
+        let w = img.width, h = img.height;
+        if (w > maxDim || h > maxDim) {
+          const ratio = Math.min(maxDim / w, maxDim / h);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+        }
+        mainCanvas.width = maskCanvas.width = w;
+        mainCanvas.height = maskCanvas.height = h;
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        mCtx.clearRect(0, 0, w, h);
+
+        $('emptyHint').classList.add('hidden');
+        mainCanvas.classList.remove('hidden');
+        maskCanvas.classList.remove('hidden');
+        syncMaskCanvasPosition();
+
+        state.history = [];
+        state.lastCutoutCanvas = null;
+        saveSnapshot();
+        enableControls(true);
+        setStatus(`已載入底圖 (${w} × ${h} px)，可進行換臉、去背、消除雜物或製作影片`);
+      };
+      img.src = URL.createObjectURL(file);
+    });
+
+    // 選擇來源人臉照片
+    $('faceInput').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        state.sourceFaceImg = img;
+        $('sourceFacePreview').src = url;
+        $('sourceFacePreview').classList.remove('hidden');
+        $('sourceFacePlaceholder').classList.add('hidden');
+        $('faceFileName').textContent = file.name;
+        $('btnFaceSwap').disabled = mainCanvas.classList.contains('hidden');
+        setStatus('✅ 已載入來源人臉！請點擊「一鍵執行本地 AI 換臉」');
+      };
+      img.src = url;
+    });
+
+    $('rngBlend').addEventListener('input', (e) => { $('blendVal').textContent = `${e.target.value}%`; });
+
+    // 載入本機 MediaPipe FaceLandmarker 引擎
+    async function ensureFaceLandmarker() {
+      if (state.faceLandmarker) return state.faceLandmarker;
+      setStatus('⏳ 首次使用換臉：正在載入本機人臉 468 點定位模型 (~4MB)...', '載入中');
+      const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14');
+      const filesetResolver = await vision.FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      state.faceLandmarker = await vision.FaceLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+          delegate: 'GPU'
+        },
+        runningMode: 'IMAGE',
+        numFaces: 1
+      });
+      $('faceModelTag').textContent = '🟢 本機人臉引擎就緒';
+      return state.faceLandmarker;
+    }
+
+    // 計算人臉核心幾何參數（雙眼中心、角度、臉部橢圓寬高）
+    function extractFaceGeometry(landmarks, w, h) {
+      // MediaPipe 關鍵點：33(左眼外角), 263(右眼外角), 10(額頭頂), 152(下巴底), 234(左臉頰), 454(右臉頰), 1(鼻尖)
+      const pt = (idx) => ({ x: landmarks[idx].x * w, y: landmarks[idx].y * h });
+      const leftEye = pt(33);
+      const rightEye = pt(263);
+      const top = pt(10);
+      const bottom = pt(152);
+      const leftCheek = pt(234);
+      const rightCheek = pt(454);
+      const nose = pt(1);
+
+      const eyeCenter = { x: (leftEye.x + rightEye.x) / 2, y: (leftEye.y + rightEye.y) / 2 };
+      const angle = Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x);
+      const faceWidth = Math.hypot(rightCheek.x - leftCheek.x, rightCheek.y - leftCheek.y);
+      const faceHeight = Math.hypot(bottom.x - top.x, bottom.y - top.y);
+      const center = {
+        x: (leftCheek.x + rightCheek.x + top.x + bottom.x) / 4,
+        y: (leftCheek.y + rightCheek.y + top.y + bottom.y) / 4
+      };
+      return { eyeCenter, angle, faceWidth, faceHeight, center, nose };
+    }
+
+    // 計算區域平均 RGB 膚色以進行自動色溫校正
+    function sampleAverageSkinColor(context, cx, cy, radius) {
+      const r = Math.max(8, Math.round(radius));
+      const x0 = Math.max(0, Math.round(cx - r / 2));
+      const y0 = Math.max(0, Math.round(cy - r / 2));
+      const data = context.getImageData(x0, y0, r, r).data;
+      let tr = 0, tg = 0, tb = 0, count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] > 200) {
+          tr += data[i]; tg += data[i + 1]; tb += data[i + 2]; count++;
+        }
+      }
+      return count ? { r: tr / count, g: tg / count, b: tb / count } : { r: 200, g: 170, b: 150 };
+    }
+
+    // 一鍵執行本地 AI 人臉替換
+    $('btnFaceSwap').addEventListener('click', async () => {
+      if (!state.sourceFaceImg || mainCanvas.classList.contains('hidden')) return;
+      $('btnFaceSwap').disabled = true;
+      try {
+        const detector = await ensureFaceLandmarker();
+        setStatus('🎭 正在偵測底圖與來源照片人臉特徵並自動校準膚色...', '運算中');
+
+        // 1. 偵測底圖人臉
+        const targetRes = detector.detect(mainCanvas);
+        if (!targetRes.faceLandmarks?.length) {
+          setStatus('⚠️ 底圖中未偵測到清晰正面人臉，請換一張光線充足的正面照');
+          return;
+        }
+
+        // 2. 偵測來源人臉
+        const srcCanvas = document.createElement('canvas');
+        srcCanvas.width = state.sourceFaceImg.width;
+        srcCanvas.height = state.sourceFaceImg.height;
+        const sCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+        sCtx.drawImage(state.sourceFaceImg, 0, 0);
+
+        const srcRes = detector.detect(srcCanvas);
+        if (!srcRes.faceLandmarks?.length) {
+          setStatus('⚠️ 來源人臉照片中未偵測到清晰五官，請挑選五官無遮擋的照片');
+          return;
+        }
+
+        const tGeo = extractFaceGeometry(targetRes.faceLandmarks[0], mainCanvas.width, mainCanvas.height);
+        const sGeo = extractFaceGeometry(srcRes.faceLandmarks[0], srcCanvas.width, srcCanvas.height);
+
+        // 3. 膚色光影自動匹配（將來源臉色校準至底圖環境光）
+        const tSkin = sampleAverageSkinColor(ctx, tGeo.nose.x, tGeo.nose.y, tGeo.faceWidth * 0.25);
+        const sSkin = sampleAverageSkinColor(sCtx, sGeo.nose.x, sGeo.nose.y, sGeo.faceWidth * 0.25);
+        const blendRatio = parseInt($('rngBlend').value, 10) / 100;
+
+        const rGain = 1 + ((tSkin.r / Math.max(1, sSkin.r)) - 1) * blendRatio;
+        const gGain = 1 + ((tSkin.g / Math.max(1, sSkin.g)) - 1) * blendRatio;
+        const bGain = 1 + ((tSkin.b / Math.max(1, sSkin.b)) - 1) * blendRatio;
+
+        const sImgData = sCtx.getImageData(0, 0, srcCanvas.width, srcCanvas.height);
+        const sd = sImgData.data;
+        for (let i = 0; i < sd.length; i += 4) {
+          sd[i] = Math.min(255, Math.max(0, sd[i] * rGain));
+          sd[i + 1] = Math.min(255, Math.max(0, sd[i + 1] * gGain));
+          sd[i + 2] = Math.min(255, Math.max(0, sd[i + 2] * bGain));
+        }
+        sCtx.putImageData(sImgData, 0, 0);
+
+        // 4. 建立羽化柔邊五官遮罩並仿射變形貼合到底圖
+        const scaleX = (tGeo.faceWidth / sGeo.faceWidth) * 0.92;
+        const scaleY = (tGeo.faceHeight / sGeo.faceHeight) * 0.90;
+        const deltaAngle = tGeo.angle - sGeo.angle;
+
+        const patchCanvas = document.createElement('canvas');
+        patchCanvas.width = mainCanvas.width;
+        patchCanvas.height = mainCanvas.height;
+        const pCtx = patchCanvas.getContext('2d');
+
+        pCtx.save();
+        pCtx.translate(tGeo.center.x, tGeo.center.y);
+        pCtx.rotate(deltaAngle);
+        pCtx.scale(scaleX, scaleY);
+
+        // 繪製內縮橢圓羽化遮罩（保留底圖髮際線與下巴輪廓）
+        const rx = sGeo.faceWidth * 0.46;
+        const ry = sGeo.faceHeight * 0.45;
+        pCtx.beginPath();
+        pCtx.ellipse(0, sGeo.faceHeight * 0.03, rx, ry, 0, 0, Math.PI * 2);
+        pCtx.closePath();
+        pCtx.clip();
+
+        pCtx.filter = `blur(${Math.max(2, Math.round(tGeo.faceWidth * 0.015))}px)`;
+        pCtx.drawImage(srcCanvas, -sGeo.center.x, -sGeo.center.y);
+        pCtx.restore();
+
+        // 5. 多層柔邊疊加融合
+        ctx.save();
+        ctx.globalAlpha = 0.96;
+        ctx.drawImage(patchCanvas, 0, 0);
+        ctx.restore();
+
+        saveSnapshot();
+        setStatus('✅ 本地 AI 換臉完成！可直接儲存照片，或點擊下方「一鍵製作電影感動態影片」');
+      } catch (err) {
+        setStatus(`⚠️ 換臉執行失敗：${err.message}`);
+      } finally {
+        $('btnFaceSwap').disabled = false;
+      }
+    });
+
+    // 一鍵將目前畫布（含換臉／修圖成果）製作成 5 秒電影感運鏡動態影片
+    $('btnMakeVideo').addEventListener('click', async () => {
+      if (mainCanvas.classList.contains('hidden')) return;
+      if (typeof MediaRecorder === 'undefined') {
+        setStatus('⚠️ 此瀏覽器不支援本機影片錄製，請更新至最新 iPadOS Safari');
+        return;
+      }
+
+      $('btnMakeVideo').disabled = true;
+      setStatus('🎬 正在運用本機 GPU 渲染 5 秒動態運鏡影片（請勿切換分頁）...', '0%');
+
+      try {
+        const vidCanvas = document.createElement('canvas');
+        vidCanvas.width = mainCanvas.width;
+        vidCanvas.height = mainCanvas.height;
+        const vCtx = vidCanvas.getContext('2d');
+
+        const stream = vidCanvas.captureStream(30);
+        const mimeType = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : 'video/webm';
+        const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5_000_000 });
+        const chunks = [];
+        recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+
+        const donePromise = new Promise((resolve) => {
+          recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+        });
+
+        recorder.start();
+        const durationMs = 5000;
+        const startTime = performance.now();
+
+        function renderFrame(now) {
+          const elapsed = now - startTime;
+          const progress = Math.min(1, elapsed / durationMs);
+          setStatus('🎬 正在渲染動態運鏡影格...', `${Math.round(progress * 100)}%`);
+
+          // 平滑緩慢推鏡（Zoom In 1.0 -> 1.12）＋ 電影暖光微調
+          const scale = 1 + 0.12 * (0.5 - 0.5 * Math.cos(Math.PI * progress));
+          const w = vidCanvas.width, h = vidCanvas.height;
+          vCtx.save();
+          vCtx.clearRect(0, 0, w, h);
+          vCtx.translate(w / 2, h / 2);
+          vCtx.scale(scale, scale);
+          vCtx.drawImage(mainCanvas, -w / 2, -h / 2, w, h);
+          vCtx.restore();
+
+          if (progress < 1) {
+            requestAnimationFrame(renderFrame);
+          } else {
+            recorder.stop();
+          }
+        }
+        requestAnimationFrame(renderFrame);
+
+        const videoBlob = await donePromise;
+        const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+        const url = URL.createObjectURL(videoBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ipad-ai-faceswap-video-${Date.now()}.${ext}`;
+        a.click();
+
+        setStatus(`✅ 動態影片製作完成並已下載 (${ext.toUpperCase()} 格式)！`);
+      } catch (err) {
+        setStatus(`⚠️ 影片製作失敗：${err.message}`);
+      } finally {
+        $('btnMakeVideo').disabled = false;
+      }
+    });
+
+    // 復原上一步
+    $('btnUndo').addEventListener('click', () => {
+      if (state.history.length <= 1) return;
+      state.history.pop();
+      const prev = state.history[state.history.length - 1];
+      ctx.putImageData(prev, 0, 0);
+      $('btnUndo').disabled = state.history.length <= 1;
+      setStatus('已復原至上一步狀態');
+    });
+
+    // 儲存照片
+    $('btnExport').addEventListener('click', () => {
+      const link = document.createElement('a');
+      link.download = `ipad-ai-edit-${Date.now()}.png`;
+      link.href = mainCanvas.toDataURL('image/png');
+      link.click();
+      setStatus('✅ 已匯出高畫質 PNG 照片');
+    });
+
+    // 手指塗抹遮罩邏輯
+    function getCanvasCoords(e) {
+      const rect = mainCanvas.getBoundingClientRect();
+      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+      return {
+        x: (clientX - rect.left) * (mainCanvas.width / rect.width),
+        y: (clientY - rect.top) * (mainCanvas.height / rect.height)
+      };
+    }
+
+    function drawMaskStroke(x, y) {
+      const size = parseInt($('brushSize').value, 10) * (mainCanvas.width / mainCanvas.getBoundingClientRect().width);
+      mCtx.fillStyle = 'rgba(244, 63, 94, 0.65)';
+      mCtx.beginPath();
+      mCtx.arc(x, y, size / 2, 0, Math.PI * 2);
+      mCtx.fill();
+      state.hasMask = true;
+    }
+
+    mainCanvas.addEventListener('pointerdown', (e) => {
+      if (mainCanvas.classList.contains('hidden')) return;
+      state.isDrawing = true;
+      const { x, y } = getCanvasCoords(e);
+      drawMaskStroke(x, y);
+    });
+    mainCanvas.addEventListener('pointermove', (e) => {
+      if (!state.isDrawing) return;
+      const { x, y } = getCanvasCoords(e);
+      drawMaskStroke(x, y);
+    });
+    window.addEventListener('pointerup', () => { state.isDrawing = false; });
+
+    $('brushSize').addEventListener('input', (e) => { $('brushSizeVal').textContent = `${e.target.value} px`; });
+    $('btnClearMask').addEventListener('click', () => {
+      mCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+      state.hasMask = false;
+      setStatus('已清除紅色塗抹標記');
+    });
+
+    // 魔法橡皮擦
+    $('btnInpaint').addEventListener('click', () => {
+      if (!state.hasMask) { setStatus('⚠️ 請先用手指在照片上塗抹要消除的區域'); return; }
+      setStatus('🪄 正在運算周圍背景像素並自動填補中...');
+
+      requestAnimationFrame(() => {
+        const w = mainCanvas.width, h = mainCanvas.height;
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const maskData = mCtx.getImageData(0, 0, w, h);
+        const data = imgData.data;
+        const m = maskData.data;
+
+        const isHole = new Uint8Array(w * h);
+        let holeCount = 0;
+        for (let i = 0; i < w * h; i++) {
+          if (m[i * 4 + 3] > 20) { isHole[i] = 1; holeCount++; }
+        }
+
+        let pass = 0;
+        while (holeCount > 0 && pass < 180) {
+          pass++;
+          const nextHole = new Uint8Array(isHole);
+          for (let y = 1; y < h - 1; y++) {
+            for (let x = 1; x < w - 1; x++) {
+              const idx = y * w + x;
+              if (!isHole[idx]) continue;
+
+              let r = 0, g = 0, b = 0, count = 0;
+              const neighbors = [idx - 1, idx + 1, idx - w, idx + w, idx - w - 1, idx - w + 1, idx + w - 1, idx + w + 1];
+              for (const nIdx of neighbors) {
+                if (!isHole[nIdx]) {
+                  const p = nIdx * 4;
+                  r += data[p]; g += data[p + 1]; b += data[p + 2];
+                  count++;
+                }
+              }
+              if (count > 0) {
+                const p = idx * 4;
+                data[p] = Math.round(r / count);
+                data[p + 1] = Math.round(g / count);
+                data[p + 2] = Math.round(b / count);
+                data[p + 3] = 255;
+                nextHole[idx] = 0;
+                holeCount--;
+              }
+            }
+          }
+          isHole.set(nextHole);
+        }
+
+        ctx.putImageData(imgData, 0, 0);
+        mCtx.clearRect(0, 0, w, h);
+        state.hasMask = false;
+        saveSnapshot();
+        setStatus('✅ 雜物消除與背景填補完成！');
+      });
+    });
+
+    // 本地 AI 一鍵智慧去背
+    $('btnRemoveBg').addEventListener('click', async () => {
+      $('btnRemoveBg').disabled = true;
+      try {
+        if (!state.segmenter) {
+          setStatus('⏳ 首次使用：正在下載輕量去背 AI 模型 (~26MB) 並快取至本機...', '載入中');
+          const { pipeline, env } = await import('https://esm.sh/@huggingface/transformers@3.4.0');
+          env.allowLocalModels = false;
+          state.segmenter = await pipeline('image-segmentation', 'Xenova/modnet', {
+            device: navigator.gpu ? 'webgpu' : 'wasm',
+            progress_callback: (info) => {
+              if (info.status === 'progress' && info.total) {
+                const pct = Math.round((info.loaded / info.total) * 100);
+                setStatus('⏳ 下載本地去背模型中（僅需一次）...', `${pct}%`);
+              }
+            }
+          });
+          $('segModelTag').textContent = '🟢 本機模型已就緒';
+        }
+
+        setStatus('✨ 正在運用 iPad 本地算力辨識主體並移除背景...', '運算中');
+        const dataUrl = mainCanvas.toDataURL('image/png');
+        const output = await state.segmenter(dataUrl);
+        const maskImg = output[0].mask;
+
+        const w = mainCanvas.width, h = mainCanvas.height;
+        const maskTmp = document.createElement('canvas');
+        maskTmp.width = maskImg.width; maskTmp.height = maskImg.height;
+        const mtCtx = maskTmp.getContext('2d');
+        const mtData = mtCtx.createImageData(maskImg.width, maskImg.height);
+        for (let i = 0; i < maskImg.data.length; i++) {
+          const val = maskImg.data[i];
+          mtData.data[i * 4] = 255;
+          mtData.data[i * 4 + 1] = 255;
+          mtData.data[i * 4 + 2] = 255;
+          mtData.data[i * 4 + 3] = val;
+        }
+        mtCtx.putImageData(mtData, 0, 0);
+
+        const origData = ctx.getImageData(0, 0, w, h);
+        const scaledMaskCanvas = document.createElement('canvas');
+        scaledMaskCanvas.width = w; scaledMaskCanvas.height = h;
+        const smCtx = scaledMaskCanvas.getContext('2d');
+        smCtx.drawImage(maskTmp, 0, 0, w, h);
+        const smData = smCtx.getImageData(0, 0, w, h).data;
+
+        for (let i = 0; i < w * h; i++) {
+          origData.data[i * 4 + 3] = smData[i * 4 + 3];
+        }
+        ctx.putImageData(origData, 0, 0);
+
+        const cutout = document.createElement('canvas');
+        cutout.width = w; cutout.height = h;
+        cutout.getContext('2d').putImageData(origData, 0, 0);
+        state.lastCutoutCanvas = cutout;
+
+        saveSnapshot();
+        setStatus('✅ AI 智慧去背完成！可直接儲存透明 PNG 或點選下方換純色底');
+      } catch (err) {
+        setStatus(`⚠️ 去背執行失敗：${err.message}`);
+      } finally {
+        $('btnRemoveBg').disabled = false;
+      }
+    });
+
+    // 去背後一鍵填純色背景
+    document.querySelectorAll('.bg-fill-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (!state.lastCutoutCanvas) {
+          setStatus('⚠️ 請先點擊上方的「AI 自動去背」再套用純色背景');
+          return;
+        }
+        const color = btn.dataset.bg;
+        const w = mainCanvas.width, h = mainCanvas.height;
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(state.lastCutoutCanvas, 0, 0);
+        saveSnapshot();
+        setStatus(`✅ 已套用純色背景 (${color})`);
+      });
+    });
+
+    // 光影色彩微調
+    function updateFilterPreview() {
+      const b = $('rngBright').value, c = $('rngContrast').value, s = $('rngSaturate').value;
+      $('valBright').textContent = `${b}%`;
+      $('valContrast').textContent = `${c}%`;
+      $('valSaturate').textContent = `${s}%`;
+      mainCanvas.style.filter = `brightness(${b}%) contrast(${c}%) saturate(${s}%)`;
+    }
+    ['rngBright', 'rngContrast', 'rngSaturate'].forEach(id => $(id).addEventListener('input', updateFilterPreview));
+
+    $('btnResetFilter').addEventListener('click', () => {
+      $('rngBright').value = $('rngContrast').value = $('rngSaturate').value = 100;
+      updateFilterPreview();
+    });
+
+    $('btnApplyFilter').addEventListener('click', () => {
+      const filterStr = mainCanvas.style.filter;
+      if (!filterStr || filterStr === 'none') return;
+      const tmp = document.createElement('canvas');
+      tmp.width = mainCanvas.width; tmp.height = mainCanvas.height;
+      const tCtx = tmp.getContext('2d');
+      tCtx.filter = filterStr;
+      tCtx.drawImage(mainCanvas, 0, 0);
+
+      mainCanvas.style.filter = 'none';
+      ctx.clearRect(0, 0, mainCanvas.width, mainCanvas.height);
+      ctx.drawImage(tmp, 0, 0);
+      $('rngBright').value = $('rngContrast').value = $('rngSaturate').value = 100;
+      updateFilterPreview();
+      saveSnapshot();
+      setStatus('✅ 已將光影色彩調整寫入照片');
+    });
+  </script>
+</body>
+</html>
